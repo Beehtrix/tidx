@@ -53,6 +53,8 @@ pub type SharedClickHouseConfigs = Arc<RwLock<HashMap<u64, ChainClickHouseConfig
 pub type SharedTrustedNetworks = Arc<StdRwLock<TrustedNetworks>>;
 const MAX_CONCURRENT_API_QUERIES: usize = 32;
 const MAX_LIVE_CONNECTIONS: usize = 20;
+/// How long a validated query waits for a permit before answering 503.
+const QUERY_PERMIT_WAIT: Duration = Duration::from_secs(5);
 
 /// Per-process API limits, from `[http]`.
 #[derive(Clone, Copy, Debug)]
@@ -378,13 +380,7 @@ fn build_router(state: AppState, mode: ApiMode) -> Router<()> {
         .route("/status", get(handle_status));
 
     if mode != ApiMode::Sync {
-        router = router.route(
-            "/query",
-            get(handle_query).layer(axum::middleware::from_fn_with_state(
-                state.query_permits.clone(),
-                limit_query,
-            )),
-        );
+        router = router.route("/query", get(handle_query));
     }
 
     router = match mode {
@@ -593,19 +589,6 @@ struct QueryResponse {
     ok: bool,
 }
 
-async fn limit_query(
-    State(permits): State<Arc<Semaphore>>,
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
-    let Ok(permit) = permits.acquire_owned().await else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    crate::service::QUERY_PERMIT
-        .scope(Arc::new(permit), next.run(request))
-        .await
-}
-
 async fn handle_query(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -708,56 +691,88 @@ async fn handle_query_once(
         }
     };
 
-    let result = match route {
-        crate::query::QueryRoute::ClickHouse => {
-            // ClickHouse directly for OLAP queries
-            let clickhouse = state
-                .get_clickhouse(Some(params.chain_id))
-                .await
-                .ok_or_else(|| {
-                    ApiError::BadRequest(format!(
-                        "ClickHouse not configured for chain_id: {}",
-                        params.chain_id
-                    ))
-                })?;
-
-            crate::service::execute_query_clickhouse(&clickhouse, &params.sql, &sigs, &options)
-                .await
-                .map_err(|e| ApiError::QueryError(e.to_string()))?
+    // The request has been validated above, so waiting for a permit now cannot
+    // hold a bad request behind slow queries. The wait is bounded: a full
+    // queue answers 503 instead of queueing without a deadline.
+    let permit = match tokio::time::timeout(
+        QUERY_PERMIT_WAIT,
+        state.query_permits.clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => Arc::new(permit),
+        Ok(Err(_)) => {
+            return Err(ApiError::ServiceUnavailable(
+                "Query capacity is closed".to_string(),
+            ));
         }
-        crate::query::QueryRoute::Tiered => {
-            // Split hot/cold at the prune boundary when possible; otherwise
-            // PostgreSQL over tiered.* views (hot PG window + ClickHouse archive).
-            let clickhouse = state.get_clickhouse(Some(params.chain_id)).await;
-            crate::service::execute_query_tiered(
-                &pool,
-                clickhouse.as_deref(),
-                params.chain_id,
-                &params.sql,
-                &sigs,
-                &options,
-            )
-            .await
-            .map_err(map_pg_err)?
-        }
-        crate::query::QueryRoute::PostgresViaClickHouse => {
-            // PostgreSQL over the ch.* pg_clickhouse foreign tables: full
-            // ClickHouse archive, no hot PostgreSQL arm.
-            crate::service::execute_query_postgres_via_clickhouse(
-                &pool,
-                &params.sql,
-                &sigs,
-                &options,
-            )
-            .await
-            .map_err(map_pg_err)?
-        }
-        crate::query::QueryRoute::Postgres => {
-            crate::service::execute_query_postgres(&pool, &params.sql, &sigs, &options)
-                .await
-                .map_err(map_pg_err)?
+        Err(_) => {
+            return Err(ApiError::ServiceUnavailable(
+                "Too many concurrent queries".to_string(),
+            ));
         }
     };
+
+    let result = crate::service::QUERY_PERMIT
+        .scope(permit, async {
+            let result = match route {
+                crate::query::QueryRoute::ClickHouse => {
+                    // ClickHouse directly for OLAP queries
+                    let clickhouse = state
+                        .get_clickhouse(Some(params.chain_id))
+                        .await
+                        .ok_or_else(|| {
+                            ApiError::BadRequest(format!(
+                                "ClickHouse not configured for chain_id: {}",
+                                params.chain_id
+                            ))
+                        })?;
+
+                    crate::service::execute_query_clickhouse(
+                        &clickhouse,
+                        &params.sql,
+                        &sigs,
+                        &options,
+                    )
+                    .await
+                    .map_err(|e| ApiError::QueryError(e.to_string()))?
+                }
+                crate::query::QueryRoute::Tiered => {
+                    // Split hot/cold at the prune boundary when possible; otherwise
+                    // PostgreSQL over tiered.* views (hot PG window + ClickHouse archive).
+                    let clickhouse = state.get_clickhouse(Some(params.chain_id)).await;
+                    crate::service::execute_query_tiered(
+                        &pool,
+                        clickhouse.as_deref(),
+                        params.chain_id,
+                        &params.sql,
+                        &sigs,
+                        &options,
+                    )
+                    .await
+                    .map_err(map_pg_err)?
+                }
+                crate::query::QueryRoute::PostgresViaClickHouse => {
+                    // PostgreSQL over the ch.* pg_clickhouse foreign tables: full
+                    // ClickHouse archive, no hot PostgreSQL arm.
+                    crate::service::execute_query_postgres_via_clickhouse(
+                        &pool,
+                        &params.sql,
+                        &sigs,
+                        &options,
+                    )
+                    .await
+                    .map_err(map_pg_err)?
+                }
+                crate::query::QueryRoute::Postgres => {
+                    crate::service::execute_query_postgres(&pool, &params.sql, &sigs, &options)
+                        .await
+                        .map_err(map_pg_err)?
+                }
+            };
+            Ok::<_, ApiError>(result)
+        })
+        .await?;
 
     Ok(Json(QueryResponse { result, ok: true }))
 }
@@ -1111,6 +1126,7 @@ pub enum ApiError {
     Internal(String),
     Forbidden(String),
     NotFound(String),
+    ServiceUnavailable(String),
 }
 
 impl std::fmt::Display for ApiError {
@@ -1122,6 +1138,7 @@ impl std::fmt::Display for ApiError {
             ApiError::Internal(msg) => write!(f, "{msg}"),
             ApiError::Forbidden(msg) => write!(f, "{msg}"),
             ApiError::NotFound(msg) => write!(f, "{msg}"),
+            ApiError::ServiceUnavailable(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -1135,6 +1152,7 @@ impl IntoResponse for ApiError {
             ApiError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
             ApiError::Forbidden(msg) => (StatusCode::FORBIDDEN, msg),
             ApiError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
+            ApiError::ServiceUnavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
         };
 
         let body = serde_json::json!({
@@ -1429,5 +1447,61 @@ mod tests {
         .unwrap();
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains("Live stream capacity reached"), "got: {text}");
+    }
+
+    fn test_api_state(permits: usize) -> AppState {
+        // Nothing listens on port 1; the pool only needs to exist so the
+        // chain lookup passes.
+        let mut config = deadpool_postgres::Config::new();
+        config.url = Some("postgres://tidx@127.0.0.1:1/tidx".to_string());
+        let pool = config
+            .create_pool(
+                Some(deadpool_postgres::Runtime::Tokio1),
+                tokio_postgres::NoTls,
+            )
+            .unwrap();
+        AppState {
+            pools: Arc::new(RwLock::new(HashMap::from([(1, pool)]))),
+            default_chain_id: 1,
+            broadcaster: Arc::new(Broadcaster::new()),
+            clickhouse_configs: Arc::new(RwLock::new(HashMap::new())),
+            clickhouse_engines: Arc::new(RwLock::new(HashMap::new())),
+            trusted_networks: Arc::default(),
+            query_permits: Arc::new(Semaphore::new(permits)),
+            max_live_connections: MAX_LIVE_CONNECTIONS,
+            live_idle_timeout: Duration::from_secs(300),
+            live_max_duration: Duration::from_secs(3600),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invalid_query_is_rejected_without_waiting_for_a_permit() {
+        use axum::body::Body;
+        use tower::Service;
+        let mut router = build_router(test_api_state(0), ApiMode::Serve);
+        let request = axum::http::Request::builder()
+            .uri("/query?chainId=1")
+            .body(Body::empty())
+            .unwrap();
+        // No permit exists, so a request that waited for one would never finish.
+        let response =
+            tokio::time::timeout(Duration::from_secs(1), Service::call(&mut router, request))
+                .await
+                .expect("invalid request must not wait for a permit")
+                .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn query_answers_503_when_no_permit_is_free() {
+        use axum::body::Body;
+        use tower::Service;
+        let mut router = build_router(test_api_state(0), ApiMode::Serve);
+        let request = axum::http::Request::builder()
+            .uri("/query?chainId=1&sql=SELECT%201")
+            .body(Body::empty())
+            .unwrap();
+        let response = Service::call(&mut router, request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

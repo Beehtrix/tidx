@@ -12,7 +12,7 @@ mod wide_integers;
 use anyhow::{Result, anyhow};
 use sqlparser::dialect::ClickHouseDialect;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tracing::{debug, error, info, warn};
 
 use crate::config::ClickHouseConfig;
@@ -45,6 +45,28 @@ const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long connecting to a ClickHouse instance may take.
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long the disconnect handler waits for `KILL QUERY ... SYNC` to return.
+const KILL_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Counter that keeps every statement's `query_id` unique in this process.
+static QUERY_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A unique, URL-safe ClickHouse `query_id` for one statement. It lets a
+/// disconnect kill exactly the statement that the caller left.
+fn next_query_id() -> String {
+    let n = QUERY_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("tidx-{}-{n}-{nanos:x}", std::process::id())
+}
+
+/// Escape a `query_id` for a single-quoted ClickHouse string literal.
+fn escape_query_id(query_id: &str) -> String {
+    query_id.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
 /// A single ClickHouse instance (connection + URL).
 #[derive(Clone)]
 struct Instance {
@@ -72,6 +94,41 @@ pub struct ClickHouseEngine {
     primary_retry_after: std::time::Duration,
     /// Database name for this chain (e.g., "tidx_4217" for chain 4217)
     database: String,
+}
+
+/// Stop a running statement by its `query_id` and wait for ClickHouse to
+/// confirm that it stopped (`SYNC`), so the API permit is released only after
+/// the statement no longer runs.
+async fn kill_query(inst: &Instance, query_id: &str) {
+    let url = format!("{}/", inst.url.trim_end_matches('/'));
+    let sql = format!(
+        "KILL QUERY WHERE query_id = '{}' SYNC",
+        escape_query_id(query_id)
+    );
+    let mut req = inst
+        .http_client
+        .post(&url)
+        .body(sql)
+        .timeout(KILL_QUERY_TIMEOUT);
+    if let Some(ref user) = inst.user {
+        req = req.header("X-ClickHouse-User", user);
+    }
+    if let Some(ref password) = inst.password {
+        req = req.header("X-ClickHouse-Key", password);
+    }
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) => warn!(
+            status = %resp.status(),
+            query_id,
+            "ClickHouse KILL QUERY failed for disconnected client"
+        ),
+        Err(error) => warn!(
+            %error,
+            query_id,
+            "ClickHouse KILL QUERY request failed for disconnected client"
+        ),
+    }
 }
 
 impl ClickHouseEngine {
@@ -408,7 +465,21 @@ impl ClickHouseEngine {
         timeout_ms: Option<u64>,
         settings: &[(&str, &str)],
     ) -> Result<QueryResult> {
-        let url = self.query_url(inst, timeout_ms, settings);
+        // Every statement carries a query_id so a caller that disconnects can
+        // kill exactly its statement. Callers may pass their own id (tests,
+        // the tiered cold arm); otherwise generate one.
+        let query_id = settings
+            .iter()
+            .find(|(key, _)| *key == "query_id")
+            .map(|(_, value)| (*value).to_string())
+            .unwrap_or_else(next_query_id);
+        let url = if settings.iter().any(|(key, _)| *key == "query_id") {
+            self.query_url(inst, timeout_ms, settings)
+        } else {
+            let mut settings = settings.to_vec();
+            settings.push(("query_id", query_id.as_str()));
+            self.query_url(inst, timeout_ms, &settings)
+        };
 
         let request_timeout = timeout_ms.map(clickhouse_request_timeout);
         let mut req = inst.http_client.post(&url).body(sql.to_string());
@@ -424,17 +495,37 @@ impl ClickHouseEngine {
         // Keep only this attempt alive on disconnect, not the failover loop.
         // The deadline covers both headers and body. Build the URL above so
         // the tag from the calling task is preserved.
-        let json_response = if let (Some(timeout), Ok(permit)) = (
-            request_timeout,
-            crate::service::QUERY_PERMIT.try_with(Arc::clone),
-        ) {
+        let json_response = if let Ok(permit) = crate::service::QUERY_PERMIT.try_with(Arc::clone) {
             let database = self.database.clone();
-            let req = req.query(&[("cancel_http_readonly_queries_on_client_close", "1")]);
-            tokio::spawn(async move {
+            let instance = inst.clone();
+            let query_id = query_id.clone();
+            // Dropping the caller-side future signals the task to kill the
+            // statement before it releases the permit.
+            let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+            struct CancelOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+            impl Drop for CancelOnDrop {
+                fn drop(&mut self) {
+                    if let Some(tx) = self.0.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+            let cancel = CancelOnDrop(Some(cancel_tx));
+            let task = tokio::spawn(async move {
                 let _permit = permit;
-                Self::read_query(req, Some(timeout), &database).await
-            })
-            .await??
+                let read = Self::read_query(req, request_timeout, &database);
+                tokio::pin!(read);
+                tokio::select! {
+                    result = &mut read => result,
+                    _ = async move { let _ = cancel_rx.await; } => {
+                        kill_query(&instance, &query_id).await;
+                        Err(anyhow!("query cancelled by client disconnect"))
+                    }
+                }
+            });
+            let result = task.await?;
+            drop(cancel);
+            result?
         } else {
             Self::read_query(req, request_timeout, &self.database).await?
         };
@@ -1432,18 +1523,32 @@ mod tests {
 
         let base = "/?database=tidx_4217&default_format=JSONCompact&max_result_bytes=10485760&result_overflow_mode=throw&union_default_mode=DISTINCT";
         let cap = format!("max_memory_usage={MAX_USER_QUERY_MEMORY_BYTES}");
+        let mut targets = server.await.unwrap();
+        // Every statement carries its own generated query_id, appended last.
+        let mut query_ids = Vec::new();
+        for target in &mut targets {
+            let (rest, query_id) = target
+                .split_once("&query_id=")
+                .unwrap_or_else(|| panic!("no query_id in {target}"));
+            assert!(query_id.starts_with("tidx-"), "{query_id}");
+            query_ids.push(query_id.to_string());
+            *target = rest.to_string();
+        }
         assert_eq!(
-            server.await.unwrap(),
+            targets,
             [
                 format!("{base}&max_execution_time=2&{cap}"),
                 format!("{base}&max_execution_time=2&date_time_output_format=iso&{cap}"),
                 base.to_string(),
             ]
         );
+        query_ids.sort();
+        query_ids.dedup();
+        assert_eq!(query_ids.len(), 3, "each statement gets its own query_id");
     }
 
     #[tokio::test]
-    async fn disconnected_clickhouse_query_keeps_its_permit() {
+    async fn disconnected_clickhouse_query_is_killed_and_releases_its_permit() {
         use crate::service::QUERY_PERMIT;
         use std::time::Duration;
 
@@ -1487,15 +1592,100 @@ mod tests {
             result = tokio::time::timeout(Duration::from_secs(3), active) => result.unwrap(),
         }
         drop(query);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(150), permits.acquire())
-                .await
-                .is_err()
-        );
+        // The disconnect handler kills the statement and waits for ClickHouse
+        // to confirm (`SYNC`) before releasing the permit.
         let _next = tokio::time::timeout(Duration::from_secs(3), permits.acquire())
             .await
             .unwrap()
             .unwrap();
+        let gone = async {
+            loop {
+                let rows = engine
+                    .query(
+                        "SELECT 1 FROM system.processes WHERE query_id = 'tidx_disconnect_regression'",
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                if rows.row_count == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(3), gone)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn disconnected_clickhouse_query_is_killed_by_its_query_id() {
+        use crate::service::QUERY_PERMIT;
+        use std::time::Duration;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        // The first request is the query: keep it open without a response.
+        // The second is the KILL sent when the caller drops its future.
+        let server = tokio::spawn(async move {
+            let (mut query_stream, _) = listener.accept().await.unwrap();
+            let query_request = read_request(&mut query_stream).await;
+            let _ = started_tx.send(());
+            let (mut kill_stream, _) = listener.accept().await.unwrap();
+            let kill_request = read_request(&mut kill_stream).await;
+            let body = r#"{"meta":[],"data":[],"rows":0}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            kill_stream.write_all(response.as_bytes()).await.unwrap();
+            kill_stream.shutdown().await.unwrap();
+            drop(query_stream);
+            (query_request, kill_request)
+        });
+
+        let engine = ClickHouseEngine::new(
+            &ClickHouseConfig {
+                enabled: true,
+                url,
+                database: Some("default".to_string()),
+                ..Default::default()
+            },
+            1,
+        )
+        .unwrap();
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = Arc::new(permits.clone().acquire_owned().await.unwrap());
+        let mut query = Box::pin(QUERY_PERMIT.scope(
+            permit,
+            engine.query_user_with_settings("SELECT 1", &[], 5_000, 10, &[]),
+        ));
+        tokio::select! {
+            result = &mut query => panic!("query finished before disconnect: {result:?}"),
+            _ = started_rx => {}
+        }
+        drop(query);
+        let _next = tokio::time::timeout(Duration::from_secs(3), permits.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        let (query_request, kill_request) = tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let query_line = query_request.lines().next().unwrap_or_default();
+        let query_id = query_line
+            .split(|c| c == '?' || c == '&' || c == ' ')
+            .find_map(|part| part.strip_prefix("query_id="))
+            .expect("query request carries a query_id");
+        assert!(query_id.starts_with("tidx-"), "{query_id}");
+        let expected_kill = format!("KILL QUERY WHERE query_id = '{query_id}' SYNC");
+        assert!(
+            kill_request.contains(&expected_kill),
+            "kill request: {kill_request}"
+        );
     }
 
     #[tokio::test]
